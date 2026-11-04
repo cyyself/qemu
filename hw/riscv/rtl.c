@@ -15,6 +15,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/units.h"
 #include "qemu/error-report.h"
 #include "qemu/main-loop.h"
 #include "qemu/timer.h"
@@ -24,6 +25,7 @@
 #include "hw/core/irq.h"
 #include "hw/char/serial-mm.h"
 #include "hw/riscv/rtl.h"
+#include "trace.h"
 #include "hw/riscv/boot.h"
 #include "hw/riscv/boot_opensbi.h"
 #include "hw/virtio/virtio-mmio.h"
@@ -186,8 +188,8 @@ static void rtl_handle_dma_read_resp(RTLMachineState *s,
                 s->dma_read_resp_pending = false;
             }
             if (resp_hdr.status == 0) {
-                info_report("rtl: DMA_READ_RESP req_id=%u size=%u OK",
-                            resp_hdr.req_id, data_size);
+                /* per-transfer: hot path, keep out of the console */
+                trace_rtl_dma_read_resp(resp_hdr.req_id, data_size);
             } else {
                 warn_report("rtl: DMA_READ_RESP req_id=%u status=%u",
                             resp_hdr.req_id, resp_hdr.status);
@@ -602,6 +604,257 @@ static void rtl_accept_handler(void *opaque)
  * Called after peripheral devices are created in rtl_machine_init().
  */
 
+/* ==================== FPGA mailbox fast path ==================== */
+
+/* rocket_shell register offsets (fpga/host/shell_regs.h) */
+#define FPGA_REG_ID             0x000
+#define FPGA_REG_IRQ            0x010
+#define FPGA_REG_MMIO_STATUS    0x100   /* [0] pending [1] write [6:4] size [15:8] strb */
+#define FPGA_REG_MMIO_ADDR      0x104
+#define FPGA_REG_MMIO_WDATA_LO  0x108
+#define FPGA_REG_MMIO_WDATA_HI  0x10C
+#define FPGA_REG_MMIO_RDATA_LO  0x110
+#define FPGA_REG_MMIO_RDATA_HI  0x114
+#define FPGA_REG_MMIO_COMPLETE  0x118
+#define RTL_PCI_COMMAND              0x04    /* PCI config: Command register */
+#define RTL_PCI_COMMAND_INTX_DISABLE 0x400
+#define FPGA_REG_IRQ_EN         0x020   /* [0] interrupt while a beat is pending (v2.0) */
+#define FPGA_MBOX_SPIN_NS       (50 * 1000)    /* spin this long after a beat */
+#define FPGA_MBOX_SLEEP_NS      (1000 * 1000)  /* then sleep <= 1 ms on the interrupt */
+#define FPGA_SHELL_ID           0x52544C31u   /* "RTL1" */
+#define FPGA_REGS_SIZE          (1 * MiB)
+
+static inline uint32_t fpga_rd(RTLMachineState *s, uint32_t off)
+{
+    return s->fpga_regs[off / 4];
+}
+
+static inline void fpga_wr(RTLMachineState *s, uint32_t off, uint32_t v)
+{
+    s->fpga_regs[off / 4] = v;
+}
+
+/*
+ * Service one MMIO beat from the rocket_shell mailbox: same semantics as
+ * fpga_bridge's service_mmio() (byte strobes split into naturally aligned
+ * accesses, read data placed in its 64-bit lane), dispatched straight into
+ * QEMU's memory system under the BQL.
+ */
+static void rtl_mailbox_service(RTLMachineState *s, uint32_t st)
+{
+    uint32_t addr = fpga_rd(s, FPGA_REG_MMIO_ADDR);
+
+    if (st & 2) {
+        uint32_t strb = (st >> 8) & 0xff;
+        uint64_t data = 0;
+        uint32_t base = addr & ~7u;
+        uint32_t resp = 0;
+
+        if (strb & 0x0f) {
+            data |= fpga_rd(s, FPGA_REG_MMIO_WDATA_LO);
+        }
+        if (strb & 0xf0) {
+            data |= (uint64_t)fpga_rd(s, FPGA_REG_MMIO_WDATA_HI) << 32;
+        }
+        bql_lock();
+        for (unsigned i = 0; i < 8;) {
+            unsigned n = 8;
+            uint64_t v;
+
+            if (!(strb & (1u << i))) {
+                i++;
+                continue;
+            }
+            while (n > 1 && ((i % n) ||
+                   ((strb >> i) & ((1u << n) - 1)) != ((1u << n) - 1))) {
+                n >>= 1;
+            }
+            v = cpu_to_le64(n == 8 ? data : (data >> (8 * i)) & ((1ull << (8 * n)) - 1));
+            if (address_space_write(&address_space_memory, base + i,
+                                    MEMTXATTRS_UNSPECIFIED, &v, n) != MEMTX_OK) {
+                resp = 2;   /* SLVERR */
+            }
+            i += n;
+        }
+        bql_unlock();
+        fpga_wr(s, FPGA_REG_MMIO_COMPLETE, resp);
+    } else {
+        uint32_t size = MIN(1u << ((st >> 4) & 7), 8u);
+        uint64_t v = 0, lane;
+        MemTxResult r;
+
+        bql_lock();
+        r = address_space_read(&address_space_memory, addr,
+                               MEMTXATTRS_UNSPECIFIED, &v, size);
+        bql_unlock();
+        v = le64_to_cpu(v);
+        lane = (size == 8) ? v : (v << (8 * (addr & 7)));
+        fpga_wr(s, FPGA_REG_MMIO_RDATA_LO, (uint32_t)lane);
+        fpga_wr(s, FPGA_REG_MMIO_RDATA_HI, (uint32_t)(lane >> 32));
+        fpga_wr(s, FPGA_REG_MMIO_COMPLETE, r == MEMTX_OK ? 0 : 2);
+    }
+}
+
+/*
+ * Sleep until the mailbox interrupt (or a timeout); IRQ_EN armed around the
+ * wait.  The FPGA raises XDMA user interrupt 0 as legacy INTx, delivered by
+ * uio_pci_generic: its handler masks INTx (PCI Command bit 10, INTx Disable)
+ * and makes the fd readable; userspace unmasks by clearing that bit through
+ * the device's sysfs config file (uio_pci_generic has no irqcontrol write).
+ */
+static void rtl_mailbox_unmask_intx(RTLMachineState *s)
+{
+    uint16_t cmd;
+
+    if (pread(s->mmio_cfg_fd, &cmd, 2, RTL_PCI_COMMAND) == 2 &&
+        (le16_to_cpu(cmd) & RTL_PCI_COMMAND_INTX_DISABLE)) {
+        cmd = cpu_to_le16(le16_to_cpu(cmd) & ~RTL_PCI_COMMAND_INTX_DISABLE);
+        if (pwrite(s->mmio_cfg_fd, &cmd, 2, RTL_PCI_COMMAND) != 2) {
+            error_report_once("rtl: INTx unmask failed: %s", strerror(errno));
+        }
+    }
+}
+
+static void rtl_mailbox_wait_irq(RTLMachineState *s)
+{
+    struct pollfd pfd = { .fd = s->mmio_irq_fd, .events = POLLIN };
+    struct timespec ts = { 0, FPGA_MBOX_SLEEP_NS };
+    uint32_t cnt;
+
+    fpga_wr(s, FPGA_REG_IRQ_EN, 1);
+    rtl_mailbox_unmask_intx(s);
+    if (!(fpga_rd(s, FPGA_REG_MMIO_STATUS) & 1) &&   /* beat before IRQ_EN? */
+        ppoll(&pfd, 1, &ts, NULL) > 0) {
+        if (read(s->mmio_irq_fd, &cnt, sizeof(cnt)) < 0) {
+            /* non-blocking: nothing pending */
+        }
+    }
+    fpga_wr(s, FPGA_REG_IRQ_EN, 0);
+}
+
+static void *rtl_mailbox_thread(void *opaque)
+{
+    RTLMachineState *s = opaque;
+    int64_t last_busy = get_clock();
+
+    while (qatomic_read(&s->mailbox_running)) {
+        uint32_t st = fpga_rd(s, FPGA_REG_MMIO_STATUS);
+        if (st == 0xffffffffu) {
+            /* all-ones: the AXI firewall in front of the registers tripped
+             * (or the device is gone); never service that as a request */
+            g_usleep(1000);
+            continue;
+        }
+        if (st & 1) {
+            rtl_mailbox_service(s, st);
+            last_busy = get_clock();
+        } else if (s->mmio_irq_fd >= 0 &&
+                   get_clock() - last_busy > FPGA_MBOX_SPIN_NS) {
+            rtl_mailbox_wait_irq(s);
+        }
+    }
+    return NULL;
+}
+
+static void rtl_mailbox_start(RTLMachineState *s)
+{
+    int fd = open(s->mmio_map_path, O_RDWR | O_SYNC);
+    void *p;
+
+    if (fd < 0) {
+        error_report("rtl: open mmio-map '%s': %s", s->mmio_map_path,
+                     strerror(errno));
+        exit(1);
+    }
+    p = mmap(NULL, FPGA_REGS_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) {
+        error_report("rtl: mmap mmio-map '%s': %s", s->mmio_map_path,
+                     strerror(errno));
+        exit(1);
+    }
+    s->fpga_regs = p;
+    /* The bridge has already checked shell_status, so this read is safe */
+    if (fpga_rd(s, FPGA_REG_ID) != FPGA_SHELL_ID) {
+        error_report("rtl: mmio-map '%s': bad shell ID 0x%08x",
+                     s->mmio_map_path, fpga_rd(s, FPGA_REG_ID));
+        exit(1);
+    }
+    s->mmio_irq_fd = -1;
+    if (s->mmio_irq_path && s->mmio_irq_path[0]) {
+        g_autofree char *dir = g_path_get_dirname(s->mmio_map_path);
+        g_autofree char *cfg = g_build_filename(dir, "config", NULL);
+
+        s->mmio_irq_fd = open(s->mmio_irq_path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        s->mmio_cfg_fd = open(cfg, O_RDWR | O_CLOEXEC);
+        if (s->mmio_irq_fd < 0 || s->mmio_cfg_fd < 0) {
+            error_report("rtl: open mmio-irq '%s' / '%s': %s", s->mmio_irq_path,
+                         cfg, strerror(errno));
+            exit(1);
+        }
+        info_report("rtl: mailbox thread sleeps on the FPGA interrupt (%s) "
+                    "when idle", s->mmio_irq_path);
+    }
+    s->mailbox_running = true;
+    qemu_thread_create(&s->mailbox_thread, "rtl-mailbox", rtl_mailbox_thread,
+                       s, QEMU_THREAD_DETACHED);
+    info_report("rtl: FPGA mailbox serviced in QEMU via %s", s->mmio_map_path);
+}
+
+/* ==================== Fast reads from a write-combining BAR ==================== */
+
+/*
+ * Ordinary loads from a WC-mapped PCIe BAR are issued one small read at a
+ * time (~36 MB/s for memcpy on the F37X); AVX2 non-temporal streaming loads
+ * (MOVNTDQA) fetch whole 64-byte lines with several in flight (~600 MB/s).
+ * Used as the dram-map region's ram_read_copy: device reads of guest memory
+ * (virtio TX payloads, 9p writes) go through it.
+ */
+#if defined(__x86_64__)
+#include <immintrin.h>
+#include "host/cpuinfo.h"
+
+static void __attribute__((target("avx2")))
+rtl_wc_read_copy_avx2(void *dst, const void *src, size_t len)
+{
+    uint8_t *d = dst;
+    const uint8_t *s = src;
+    size_t head = (64 - ((uintptr_t)s & 63)) & 63;
+
+    /* Streaming-load buffers are not coherent: fence so the lines are
+     * fetched again from the device rather than reused from earlier loads. */
+    _mm_mfence();
+    if (head > len) {
+        head = len;
+    }
+    memcpy(d, s, head);
+    d += head;
+    s += head;
+    len -= head;
+    for (; len >= 64; len -= 64, s += 64, d += 64) {
+        __m256i a = _mm256_stream_load_si256((__m256i *)s);
+        __m256i b = _mm256_stream_load_si256((__m256i *)(s + 32));
+        _mm256_storeu_si256((__m256i *)d, a);
+        _mm256_storeu_si256((__m256i *)(d + 32), b);
+    }
+    memcpy(d, s, len);
+    _mm_mfence();
+}
+#endif
+
+static void rtl_set_wc_read_copy(MemoryRegion *mr)
+{
+#if defined(__x86_64__)
+    if (cpuinfo & CPUINFO_AVX2) {
+        mr->ram_read_copy = rtl_wc_read_copy_avx2;
+        info_report("rtl: dram-map reads use AVX2 streaming loads");
+    }
+#endif
+}
+
+/* Total size of outstanding virtio bounce buffers on the DMA proxy */
+#define RTL_DMA_BOUNCE_LIMIT (64 * MiB)
+
 /* ==================== FDT generation ==================== */
 
 /*
@@ -650,7 +903,7 @@ static void rtl_create_fdt(RTLMachineState *s)
     qemu_fdt_add_subnode(fdt, "/cpus");
     qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
     qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
-    qemu_fdt_setprop_cell(fdt, "/cpus", "timebase-frequency", 1000000);
+    qemu_fdt_setprop_cell(fdt, "/cpus", "timebase-frequency", s->timebase_freq);
 
     /* CPU node(s) */
     cpu_intc_phandle = qemu_fdt_alloc_phandle(fdt);
@@ -1071,6 +1324,47 @@ static void rtl_connect_and_init(RTLMachineState *s)
      */
     if (s->sock.memory_mode == RTL_MEMMODE_LOCAL &&
         (s->sock.flags & RTL_CAP_COHERENT_DMA) &&
+        s->sock.dram_size > 0 && !s->dma_proxy_created &&
+        s->dram_map_path && s->dram_map_path[0]) {
+        /*
+         * Direct DMA: QEMU devices load/store the RTL DRAM through a mapping
+         * of its coherent window (FPGA: PCIe BAR -> Rocket L2 frontend), no
+         * protocol round trips.  Reads are PCIe reads, writes are posted.
+         */
+        MemoryRegion *system_memory = get_system_memory();
+        int fd = open(s->dram_map_path, O_RDWR | O_SYNC);
+        if (fd < 0) {
+            error_report("rtl: open dram-map '%s': %s", s->dram_map_path,
+                         strerror(errno));
+            exit(1);
+        }
+        s->dram_map_len = s->dram_map_offset + s->sock.dram_size;
+        s->dram_map_base = mmap(NULL, s->dram_map_len, PROT_READ | PROT_WRITE,
+                                MAP_SHARED, fd, 0);
+        close(fd);
+        if (s->dram_map_base == MAP_FAILED) {
+            error_report("rtl: mmap dram-map '%s' (0x%zx bytes): %s",
+                         s->dram_map_path, s->dram_map_len, strerror(errno));
+            exit(1);
+        }
+        memory_region_init_ram_ptr(&s->dma_proxy, NULL, "rtl-dram-direct",
+                                   s->sock.dram_size,
+                                   (uint8_t *)s->dram_map_base +
+                                   s->dram_map_offset);
+        memory_region_add_subregion_overlap(system_memory, s->sock.dram_base,
+                                            &s->dma_proxy, -1);
+        s->dma_proxy_created = true;
+        /* Device reads bounce through the fast copy (see rtl_set_wc_read_copy) */
+        rtl_set_wc_read_copy(&s->dma_proxy);
+        address_space_memory.max_bounce_buffer_size = RTL_DMA_BOUNCE_LIMIT;
+        info_report("rtl: direct DMA at 0x%lx+0x%lx via %s (+0x%lx)",
+                    (unsigned long)s->sock.dram_base,
+                    (unsigned long)s->sock.dram_size, s->dram_map_path,
+                    (unsigned long)s->dram_map_offset);
+    }
+
+    if (s->sock.memory_mode == RTL_MEMMODE_LOCAL &&
+        (s->sock.flags & RTL_CAP_COHERENT_DMA) &&
         s->sock.dram_size > 0 && !s->dma_proxy_created) {
         MemoryRegion *system_memory = get_system_memory();
         memory_region_init_io(&s->dma_proxy, NULL,
@@ -1079,6 +1373,17 @@ static void rtl_connect_and_init(RTLMachineState *s)
         memory_region_add_subregion_overlap(system_memory, s->sock.dram_base,
                                             &s->dma_proxy, -1);
         s->dma_proxy_created = true;
+
+        /*
+         * Guest RAM is an I/O region here, so virtio's dma_memory_map() of
+         * every descriptor buffer goes through the address space's bounce
+         * buffer.  Its default budget (DEFAULT_MAX_BOUNCE_BUFFER_SIZE, 4 KiB
+         * for all outstanding mappings) fails as soon as a request plus its
+         * reply exceed 4 KiB ("virtio: bogus descriptor or out of
+         * resources"), e.g. any 9p request.  Allow 64 MiB of concurrent
+         * bounce buffers (9p msize, virtio-net/blk queues).
+         */
+        address_space_memory.max_bounce_buffer_size = RTL_DMA_BOUNCE_LIMIT;
         info_report("rtl: DMA proxy at 0x%lx+0x%lx (coherent DMA via L2)",
                     (unsigned long)s->sock.dram_base,
                     (unsigned long)s->sock.dram_size);
@@ -1158,6 +1463,10 @@ static void rtl_connect_and_init(RTLMachineState *s)
                              machine->kernel_filename, strerror(errno));
             }
         }
+    }
+
+    if (s->mmio_map_path && s->mmio_map_path[0]) {
+        rtl_mailbox_start(s);
     }
 
     info_report("rtl: sending CPU_START...");
@@ -1571,6 +1880,16 @@ static void rtl_update_irq(RTLMachineState *s, int irq, int level)
     msg.hdr.length = sizeof(msg);
     msg.irq_levels = effective;
 
+    /*
+     * With direct DMA (dram-map), device writes may still sit in the CPU's
+     * write-combining buffers: drain them before the guest can see the
+     * interrupt (a full fence flushes WC buffers on x86).
+     */
+    smp_mb();
+    if (s->fpga_regs) {
+        fpga_wr(s, FPGA_REG_IRQ, (uint32_t)effective);   /* mailbox fast path */
+        return;
+    }
     rtl_send_all(s->sock.conn_fd, &msg, sizeof(msg));
 }
 
@@ -2839,6 +3158,45 @@ static void rtl_set_socket_path(Object *obj, const char *value, Error **errp)
     s->socket_path = g_strdup(value);
 }
 
+static char *rtl_get_dram_map(Object *obj, Error **errp)
+{
+    RTLMachineState *s = RTL_MACHINE(obj);
+    return g_strdup(s->dram_map_path ? s->dram_map_path : "");
+}
+
+static void rtl_set_dram_map(Object *obj, const char *value, Error **errp)
+{
+    RTLMachineState *s = RTL_MACHINE(obj);
+    g_free(s->dram_map_path);
+    s->dram_map_path = g_strdup(value);
+}
+
+static char *rtl_get_mmio_map(Object *obj, Error **errp)
+{
+    RTLMachineState *s = RTL_MACHINE(obj);
+    return g_strdup(s->mmio_map_path ? s->mmio_map_path : "");
+}
+
+static void rtl_set_mmio_map(Object *obj, const char *value, Error **errp)
+{
+    RTLMachineState *s = RTL_MACHINE(obj);
+    g_free(s->mmio_map_path);
+    s->mmio_map_path = g_strdup(value);
+}
+
+static char *rtl_get_mmio_irq(Object *obj, Error **errp)
+{
+    RTLMachineState *s = RTL_MACHINE(obj);
+    return g_strdup(s->mmio_irq_path ? s->mmio_irq_path : "");
+}
+
+static void rtl_set_mmio_irq(Object *obj, const char *value, Error **errp)
+{
+    RTLMachineState *s = RTL_MACHINE(obj);
+    g_free(s->mmio_irq_path);
+    s->mmio_irq_path = g_strdup(value);
+}
+
 static char *rtl_get_gdb_addr(Object *obj, Error **errp)
 {
     RTLMachineState *s = RTL_MACHINE(obj);
@@ -2856,6 +3214,25 @@ static void rtl_machine_instance_init(Object *obj)
 {
     RTLMachineState *s = RTL_MACHINE(obj);
     s->socket_path = g_strdup("127.0.0.1:2345");
+
+    /*
+     * Rocket-Chip's RTC ticks once every 100 core cycles in the default
+     * configuration, so the timebase depends on the RTL clock: 1 MHz for
+     * Verilator / 100 MHz, 2 MHz for the 200 MHz FPGA shell.
+     */
+    s->dram_map_offset = 0;
+    object_property_add_uint64_ptr(obj, "dram-map-offset", &s->dram_map_offset,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "dram-map-offset",
+            "Offset of guest DRAM inside the dram-map file");
+
+    s->timebase_freq = 1000000;
+    object_property_add_uint32_ptr(obj, "timebase-frequency",
+                                   &s->timebase_freq,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_set_description(obj, "timebase-frequency",
+            "RISC-V timebase frequency in Hz for the device tree "
+            "(default: 1000000)");
 }
 
 static void rtl_machine_class_init(ObjectClass *oc, const void *data)
@@ -2875,6 +3252,29 @@ static void rtl_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "rtl-sock",
             "TCP address of soc-simulator to connect to (host:port) "
             "(default: 127.0.0.1:2345)");
+
+    object_class_property_add_str(oc, "dram-map",
+                                  rtl_get_dram_map,
+                                  rtl_set_dram_map);
+    object_class_property_set_description(oc, "dram-map",
+            "mmap-able file with coherent access to the RTL DRAM (e.g. the "
+            "FPGA XDMA bypass BAR resource2_wc): direct DMA instead of the "
+            "DMA_READ/DMA_WRITE proxy");
+
+    object_class_property_add_str(oc, "mmio-map",
+                                  rtl_get_mmio_map,
+                                  rtl_set_mmio_map);
+    object_class_property_set_description(oc, "mmio-map",
+            "mmap-able file with the FPGA shell registers (PCIe BAR0 "
+            "resource0): QEMU services the CPU's MMIO mailbox and interrupt "
+            "register itself (run fpga_bridge with -Q)");
+
+    object_class_property_add_str(oc, "mmio-irq",
+                                  rtl_get_mmio_irq,
+                                  rtl_set_mmio_irq);
+    object_class_property_set_description(oc, "mmio-irq",
+            "/dev/uioN of the FPGA (uio_pci_generic): with mmio-map, the "
+            "mailbox thread sleeps on the FPGA's mailbox interrupt when idle");
 
     object_class_property_add_str(oc, "rtl-gdb",
                                   rtl_get_gdb_addr,

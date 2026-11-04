@@ -56,6 +56,9 @@ struct RTLMachineState {
     RTLSockState sock;
     char *socket_path;
 
+    /* RISC-V timebase (mtime) frequency reported in the device tree */
+    uint32_t timebase_freq;
+
     /* MMIO proxy memory region */
     MemoryRegion mmio_proxy;
 
@@ -80,6 +83,32 @@ struct RTLMachineState {
 
     /* GDB RSP server state */
     char *gdb_addr;          /* GDB listen address (host:port), NULL = disabled */
+
+    /*
+     * Direct DMA (FPGA): mmap-able file exposing the RTL DRAM coherently, e.g.
+     * the XDMA bypass BAR "/sys/bus/pci/devices/<bdf>/resource2_wc".  When set,
+     * guest DRAM is a RAM region on that mapping (dram_map_offset into the
+     * file) instead of the DMA_READ/DMA_WRITE proxy.
+     */
+    char *dram_map_path;
+    uint64_t dram_map_offset;
+    void *dram_map_base;
+    size_t dram_map_len;
+
+    /*
+     * FPGA mailbox fast path: mmap-able file with the FPGA shell registers
+     * (fpga/host/shell_regs.h, PCIe BAR0 "resource0").  When set, a QEMU
+     * thread services the CPU's MMIO mailbox and QEMU writes the interrupt
+     * register directly, instead of MMIO_READ/MMIO_WRITE/IRQ_UPDATE going
+     * through the bridge and the socket (fpga_bridge -Q).
+     */
+    char *mmio_map_path;
+    char *mmio_irq_path;     /* /dev/uioN of the FPGA (hybrid poll + interrupt) */
+    int mmio_irq_fd;
+    int mmio_cfg_fd;         /* PCI config space (sysfs): INTx unmask */
+    volatile uint32_t *fpga_regs;
+    QemuThread mailbox_thread;
+    bool mailbox_running;
     int gdb_listen_fd;       /* GDB listening socket */
     int gdb_fd;              /* GDB connected client socket */
     bool gdb_connected;

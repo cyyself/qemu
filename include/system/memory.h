@@ -840,6 +840,13 @@ struct MemoryRegion {
     DeviceState *dev;
 
     const MemoryRegionOps *ops;
+    /*
+     * Optional, RAM regions only: copy function for device reads of this
+     * RAM (address_space_map() for reading bounces through it, and direct
+     * reads of 64 bytes or more use it).  For RAM that is slow to read with
+     * ordinary loads, e.g. a PCIe BAR mapped write-combining.
+     */
+    void (*ram_read_copy)(void *dst, const void *src, size_t len);
     void *opaque;
     MemoryRegion *container;
     int mapped_via_alias; /* Mapped via an alias, container might be NULL */

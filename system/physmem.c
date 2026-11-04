@@ -3371,7 +3371,11 @@ static MemTxResult flatview_read_continue_step(MemTxAttrs attrs, uint8_t *buf,
         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
                                                false, false);
 
-        memcpy(buf, ram_ptr, *l);
+        if (mr->ram_read_copy && *l >= 64) {
+            mr->ram_read_copy(buf, ram_ptr, *l);
+        } else {
+            memcpy(buf, ram_ptr, *l);
+        }
 
         return MEMTX_OK;
     }
@@ -3729,6 +3733,41 @@ void *address_space_map(AddressSpace *as,
     RCU_READ_LOCK_GUARD();
     fv = address_space_to_flatview(as);
     mr = flatview_translate(fv, addr, &xlat, &l, is_write, attrs);
+
+    if (!is_write && mr->ram_read_copy &&
+        memory_access_is_direct(mr, is_write, attrs)) {
+        /*
+         * RAM that is slow to read in place (see ram_read_copy): hand the
+         * device a bounce buffer filled with the region's fast copy.
+         * address_space_unmap() frees it like any other bounce buffer.
+         */
+        size_t used = qatomic_read(&as->bounce_buffer_size);
+        for (;;) {
+            hwaddr alloc = MIN(as->max_bounce_buffer_size - used, l);
+            size_t actual = qatomic_cmpxchg(&as->bounce_buffer_size, used,
+                                            used + alloc);
+            if (actual == used) {
+                l = alloc;
+                break;
+            }
+            used = actual;
+        }
+        if (l == 0) {
+            *plen = 0;
+            return NULL;
+        }
+        BounceBuffer *bounce = g_malloc0(l + sizeof(BounceBuffer));
+        bounce->magic = BOUNCE_BUFFER_MAGIC;
+        memory_region_ref(mr);
+        bounce->mr = mr;
+        bounce->addr = addr;
+        bounce->len = l;
+        mr->ram_read_copy(bounce->buffer,
+                          qemu_ram_ptr_length(mr->ram_block, xlat, &l,
+                                              true, false), l);
+        *plen = l;
+        return bounce->buffer;
+    }
 
     if (!memory_access_is_direct(mr, is_write, attrs)) {
         size_t used = qatomic_read(&as->bounce_buffer_size);
