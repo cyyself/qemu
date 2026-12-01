@@ -1169,7 +1169,11 @@ static int scsi_req_xfer(SCSICommand *cmd, SCSIDevice *dev, uint8_t *buf)
     case PRE_FETCH:
     case PRE_FETCH_16:
     case ALLOW_OVERWRITE:
+    case ZBC_OUT:
         cmd->xfer = 0;
+        break;
+    case ZBC_IN:
+        cmd->xfer = ldl_be_p(&buf[10]) & 0xffffffffULL;
         break;
     case VERIFY_10:
     case VERIFY_12:

@@ -4,9 +4,13 @@ virtio_scsi_ss = ss.source_set()
 
 scsi_ss.add(files(
   'emulation.c',
+  'hddsim.c',
+  'hddsim-common.c',
   'scsi-bus.c',
   'scsi-disk.c',
   'scsi-generic.c',
+  'scsi-hddsim.c',
+  'scsi-hddsim-fast.c',
 ))
 scsi_ss.add(when: 'CONFIG_ESP', if_true: files('esp.c'))
 scsi_ss.add(when: 'CONFIG_ESP_PCI', if_true: files('esp-pci.c'))
