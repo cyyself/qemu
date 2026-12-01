@@ -3650,6 +3650,7 @@ void hddsim_common_realize(SCSIHddSimBase *s, const HddSimModeOps *mode_ops,
     p.wce = s->wce;
     p.rcd = s->rcd;
     p.urswrz = s->urswrz;
+    p.head_profile = s->head_profile;
 
     s->hds = hds_create(&p, hddsim_on_sim_done_locked, s);
     if (!s->hds) {

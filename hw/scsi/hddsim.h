@@ -157,6 +157,13 @@ typedef struct {
     double   z_finish_us;
     double   z_reset_us;
     double   z_reset_all_us;
+
+    /* Optional per-head adaptive BPI, serpentine shingle layout, & dirty-flush commit */
+    bool     head_profile;
+    bool     use_sdc_anchor_heads;
+    double   head_bpi_scale[16];
+    uint32_t serp_tracks_per_band;
+    double   dirty_flush_ovh_us;
 } hds_params_t;
 
 typedef struct {

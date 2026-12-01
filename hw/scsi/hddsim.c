@@ -109,6 +109,7 @@ typedef struct {
 
 typedef struct {
     bool     active;
+    bool     had_dirty;
     uint64_t req_id;
     uint64_t arr_seq;
     hds_ns_t arr_ns;
@@ -619,6 +620,42 @@ void hds_default_params(hds_params_t *p, uint32_t nr_zones, uint32_t nr_pmr_zone
     p->z_finish_us = 1134.3;
     p->z_reset_us = 1250.0;
     p->z_reset_all_us = 1098780.0;
+
+    p->head_profile = false;
+    p->use_sdc_anchor_heads = true;
+    static const double default_head_bpi[16] = {
+        1.0314, 1.0134, 1.0034, 0.8835,
+        1.0254, 0.9904, 1.0913, 1.0014,
+        1.0663, 0.9115, 1.0394, 0.9614,
+        0.9954, 1.0643, 0.8545, 0.9674
+    };
+    memcpy(p->head_bpi_scale, default_head_bpi, sizeof(default_head_bpi));
+    p->serp_tracks_per_band = 340U;
+    p->dirty_flush_ovh_us = 1350.0;
+}
+
+static bool lookup_calibrated_sdc_head(uint32_t pz, uint8_t *out_head) {
+    static const struct { uint32_t z; uint8_t h; } tbl[] = {
+        {524U, 0U}, {530U, 4U}, {1000U, 4U}, {2500U, 2U}, {5000U, 8U}, {7500U, 3U}, {10000U, 15U}, {12500U, 7U},
+        {15000U, 14U}, {17500U, 10U}, {20000U, 9U}, {22500U, 8U}, {25000U, 6U}, {27500U, 13U}, {30000U, 11U}, {32500U, 0U},
+        {35000U, 15U}, {37500U, 4U}, {38984U, 3U}, {38985U, 10U}, {38986U, 4U}, {38987U, 3U}, {38988U, 10U}, {38989U, 13U},
+        {38990U, 13U}, {38991U, 13U}, {38992U, 3U}, {38993U, 3U}, {38994U, 1U}, {38995U, 6U}, {38996U, 6U}, {38997U, 4U},
+        {38998U, 4U}, {38999U, 4U}, {39000U, 4U}, {39001U, 6U}, {39002U, 6U}, {39003U, 9U}, {39004U, 9U}, {39005U, 9U},
+        {39006U, 1U}, {39007U, 8U}, {39008U, 8U}, {39009U, 15U}, {39010U, 15U}, {39011U, 4U}, {39012U, 4U}, {39013U, 6U},
+        {39014U, 6U}, {39015U, 9U}, {40000U, 12U}, {42500U, 10U}, {45000U, 11U}, {47500U, 5U}, {50000U, 4U}, {51500U, 11U},
+        {52150U, 7U},
+    };
+    int lo = 0, hi = (int)(sizeof(tbl) / sizeof(tbl[0])) - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) / 2;
+        if (tbl[mid].z == pz) {
+            *out_head = tbl[mid].h;
+            return true;
+        }
+        if (tbl[mid].z < pz) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return false;
 }
 
 static double interp_smr_read_bw(uint32_t pz) {
@@ -665,18 +702,69 @@ static int build_reference_geometry(hds_disk_t *d) {
         d->ref_geom[pz].bw_write_mib_s = bw_w;
     }
 
+    uint32_t band_idx = 0U;
+    uint32_t slot_in_band = 0U;
+    uint8_t serp_head = 0U;
+    double rem_tracks_on_head = 0.0;
+    uint32_t band_cyl_base = 0U;
+    uint32_t trk_per_band = d->p.serp_tracks_per_band ? d->p.serp_tracks_per_band : 340U;
+
     for (uint32_t pz = HDS_REF_PMR_ZONES; pz < HDS_REF_TOTAL_ZONES; pz++) {
         double f = (double)(pz - HDS_REF_PMR_ZONES) / (double)(HDS_REF_SMR_ZONES - 1U);
         double u = (1.0 - sqrt(1.0 - (1.0 - rho * rho) * f)) / (1.0 - rho);
-        double bw_r = interp_smr_read_bw(pz);
-        double bw_w = bw_r * 0.973;
+        double bw_r;
+        double bw_w;
+        uint8_t head0;
+        uint32_t cyl0;
+
+        if (!d->p.head_profile) {
+            bw_r = interp_smr_read_bw(pz);
+            bw_w = bw_r * 0.973;
+            head0 = (uint8_t)((pz - HDS_REF_PMR_ZONES) % NUM_HEADS);
+            cyl0 = (uint32_t)(u * TOTAL_CYLINDERS);
+        } else {
+            while (rem_tracks_on_head <= 40.0) {
+                uint8_t h_cur = (band_idx % 2U == 0U)
+                                ? (uint8_t)slot_in_band
+                                : (uint8_t)(NUM_HEADS - 1U - slot_in_band);
+                if (slot_in_band == 0U) {
+                    band_cyl_base = (uint32_t)(u * TOTAL_CYLINDERS);
+                }
+                double m_step = (d->p.head_bpi_scale[h_cur] > 0.2)
+                                ? d->p.head_bpi_scale[h_cur] : 1.0;
+                rem_tracks_on_head += (double)trk_per_band * m_step;
+                serp_head = h_cur;
+                slot_in_band++;
+                if (slot_in_band >= NUM_HEADS) {
+                    slot_in_band = 0U;
+                    band_idx++;
+                }
+            }
+            head0 = serp_head;
+            if (d->p.use_sdc_anchor_heads) {
+                uint8_t cal_h = 0U;
+                if (lookup_calibrated_sdc_head(pz, &cal_h)) {
+                    head0 = cal_h;
+                }
+            }
+            double m_h = (d->p.head_bpi_scale[head0] > 0.2) ? d->p.head_bpi_scale[head0] : 1.0;
+            double base_zbr = 1.202339 * u * u - 119.913127 * u + 234.640365;
+            bw_r = base_zbr * m_h;
+            bw_w = bw_r * 0.976;
+            cyl0 = band_cyl_base;
+        }
+
         double bytes_per_trk = (bw_r * 1048576.0) * (HDS_T_REV_NS / 1e9) * (1.0 + skew_frac);
         uint16_t spt4k = (uint16_t)fmax(128.0, floor(bytes_per_trk / 4096.0 + 0.5));
+        if (d->p.head_profile) {
+            uint32_t zone_trks = (65536U + (uint32_t)spt4k - 1U) / (uint32_t)spt4k;
+            rem_tracks_on_head -= (double)zone_trks;
+        }
 
-        d->ref_geom[pz].cyl0 = (uint32_t)(u * TOTAL_CYLINDERS);
+        d->ref_geom[pz].cyl0 = cyl0;
         d->ref_geom[pz].spt4k = spt4k;
         d->ref_geom[pz].pitch_q8 = 256U;
-        d->ref_geom[pz].head0 = (uint8_t)((pz - HDS_REF_PMR_ZONES) % NUM_HEADS);
+        d->ref_geom[pz].head0 = head0;
         d->ref_geom[pz].type = HDS_ZT_SWR;
         d->ref_geom[pz].phi0 = (hds_turn_t)((pz - HDS_REF_PMR_ZONES) * 374761393U);
         d->ref_geom[pz].track_skew = (hds_turn_t)(0.068 * 4294967296.0);
@@ -750,7 +838,8 @@ static hds_pos_t map_lba_pos(const hds_disk_t *d, uint64_t lba512) {
     uint32_t trk_idx = (uint32_t)(in_zone_sec512 / spt512);
     uint32_t s_in_trk512 = (uint32_t)(in_zone_sec512 % spt512);
 
-    uint32_t n_heads = (g->type == HDS_ZT_CONV) ? 2U : NUM_HEADS;
+    uint32_t n_heads = (g->type == HDS_ZT_CONV) ? 2U
+                       : (d->p.head_profile ? 1U : NUM_HEADS);
     uint32_t cyl_step = ((trk_idx / n_heads) * g->pitch_q8) >> 8;
     uint32_t cyl;
     if (g->type == HDS_ZT_CONV && pz >= 262U) {
@@ -761,7 +850,8 @@ static hds_pos_t map_lba_pos(const hds_disk_t *d, uint64_t lba512) {
     if (cyl >= TOTAL_CYLINDERS) cyl = TOTAL_CYLINDERS - 1U;
     uint8_t head = (g->type == HDS_ZT_CONV)
                    ? (uint8_t)((g->head0 + (trk_idx & 1U)) & 1U)
-                   : (uint8_t)((g->head0 + (trk_idx % NUM_HEADS)) % NUM_HEADS);
+                   : (d->p.head_profile ? g->head0
+                                        : (uint8_t)((g->head0 + (trk_idx % NUM_HEADS)) % NUM_HEADS));
     hds_turn_t phi = g->phi0 + trk_idx * g->track_skew +
                      (hds_turn_t)(((uint64_t)s_in_trk512 << 32) / spt512);
 
@@ -1433,10 +1523,13 @@ static void check_and_fire_flushes(hds_disk_t *d, hds_ns_t now) {
         if (!has_older_active_slots(d, d->flushes[i].arr_seq)) {
             uint64_t fid = d->flushes[i].req_id;
             hds_ns_t arr = d->flushes[i].arr_ns;
+            bool had_dirty = d->flushes[i].had_dirty;
             d->flushes[i].active = false;
             d->nr_flushes--;
             completed_any = true;
-            hds_ns_t done_t = now + us_to_ns(d->p.empty_flush_us);
+            double fl_us = (d->p.head_profile && had_dirty && d->p.dirty_flush_ovh_us > 0.0)
+                           ? d->p.dirty_flush_ovh_us : d->p.empty_flush_us;
+            hds_ns_t done_t = now + us_to_ns(fl_us);
             heap_push(d, (hds_event_t){
                 .t = done_t, .prio = 1, .kind = EV_FLUSH_DONE,
                 .req_id = fid, .t_arr = arr, .status = HDS_OK
@@ -2535,8 +2628,20 @@ hds_status_t hds_submit_ex(hds_disk_t *d, hds_ns_t now, uint64_t req_id, hds_opc
                 .req_id = req_id, .t_arr = ts, .status = HDS_OK
             });
         } else {
+            bool dirty_now = (d->dirty_sectors512 > 0) ||
+                             (d->cur_op.busy && (d->cur_op.is_write || d->cur_op.is_destage));
+            if (!dirty_now) {
+                for (uint32_t i = 0; i < HDS_MAX_HOST_QUEUE; i++) {
+                    if (d->slots[i].active && d->slots[i].seq < fseq &&
+                        d->slots[i].op == HDS_OP_WRITE) {
+                        dirty_now = true;
+                        break;
+                    }
+                }
+            }
             d->flushes[fw_i] = (hds_flush_waiter_t){
-                .active = true, .req_id = req_id, .arr_seq = fseq, .arr_ns = ts
+                .active = true, .had_dirty = dirty_now,
+                .req_id = req_id, .arr_seq = fseq, .arr_ns = ts
             };
             d->nr_flushes++;
             if (!d->cur_op.busy) dispatch_actuator(d, ts);

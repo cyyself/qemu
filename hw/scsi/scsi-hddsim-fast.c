@@ -267,6 +267,7 @@ static const Property scsi_hddsim_fast_properties[] = {
     DEFINE_PROP_BOOL("wce", SCSIHddSimFastState, base.wce, true),
     DEFINE_PROP_BOOL("rcd", SCSIHddSimFastState, base.rcd, false),
     DEFINE_PROP_BOOL("urswrz", SCSIHddSimFastState, base.urswrz, true),
+    DEFINE_PROP_BOOL("head_profile", SCSIHddSimFastState, base.head_profile, false),
     DEFINE_PROP_UINT64("wwn", SCSIHddSimFastState, base.qdev.wwn, 0),
     DEFINE_PROP_INT32("scsi_version", SCSIHddSimFastState, base.qdev.default_scsi_version, 6),
     DEFINE_PROP_STRING("vendor", SCSIHddSimFastState, base.vendor),

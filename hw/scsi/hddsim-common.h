@@ -190,6 +190,7 @@ struct SCSIHddSimBase {
     bool                   wce;
     bool                   rcd;
     bool                   urswrz;
+    bool                   head_profile;
     bool                   default_wce;
     bool                   default_rcd;
     char                  *vendor;
